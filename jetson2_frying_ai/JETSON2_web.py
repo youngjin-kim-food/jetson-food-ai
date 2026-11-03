@@ -1202,6 +1202,14 @@ class ObserveAIWorker(threading.Thread):
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
+        if not enabled:
+            # 꺼진 뒤 마지막 판정(FILLED/EMPTY)이 로봇에 계속 나가지 않도록 UNKNOWN 으로 초기화
+            with self.result_lock:
+                if self.latest_result.get("status") != "DISABLED":
+                    self.latest_result.update(
+                        {"status": "UNKNOWN", "detected": False, "filled": False, "top1": None, "prob": 0.0}
+                    )
+            self.votes.clear()
 
     def _update_overlay(self, frame: np.ndarray, basket_mask: np.ndarray) -> None:
         if not self.camera or not self.camera.overlay_enabled:
@@ -2371,6 +2379,9 @@ class Jetson2Web:
         for worker in self.frying_workers.values():
             worker.set_enabled(enabled)
 
+    def _observe_keep_running(self) -> bool:
+        return bool(self.config.get("observe_autostart", False)) and bool(self.config.get("observe_enabled", True))
+
     def _set_observe_enabled(self, enabled: bool) -> None:
         self.observe_running = enabled
         for worker in self.observe_workers.values():
@@ -2798,7 +2809,9 @@ class Jetson2Web:
         self.pot1_start_time = None
         if not self.pot2_collecting:
             self._set_frying_enabled(False)
-            self._set_observe_enabled(False)
+            # observe_autostart 면 조리 사이에도 바켓 판정 유지 (다음 투입 판단에 필요)
+            if not self._observe_keep_running():
+                self._set_observe_enabled(False)
 
         if self.pot1_taltal_timer:
             self.pot1_taltal_timer.cancel()
@@ -2870,7 +2883,9 @@ class Jetson2Web:
         self.pot2_start_time = None
         if not self.pot1_collecting:
             self._set_frying_enabled(False)
-            self._set_observe_enabled(False)
+            # observe_autostart 면 조리 사이에도 바켓 판정 유지 (다음 투입 판단에 필요)
+            if not self._observe_keep_running():
+                self._set_observe_enabled(False)
 
         if self.pot2_taltal_timer:
             self.pot2_taltal_timer.cancel()
