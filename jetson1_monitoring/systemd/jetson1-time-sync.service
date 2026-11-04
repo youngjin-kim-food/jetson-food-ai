@@ -1,0 +1,16 @@
+[Unit]
+Description=Jetson1 time sync from Jetson2 status (MQTT)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 시계 변경·시계 기준 파일 갱신에 root 필요
+User=root
+ExecStart=/usr/bin/python3 /home/hr_dku_001/jetson-food-ai/jetson1_monitoring/time_sync_mqtt.py
+Restart=always
+RestartSec=10
+Environment="PYTHONUNBUFFERED=1"
+
+[Install]
+WantedBy=multi-user.target

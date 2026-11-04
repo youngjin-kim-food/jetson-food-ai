@@ -227,6 +227,20 @@ def _acquire_single_instance(lock_name: str) -> None:
     atexit.register(_release_lock)
 
 
+def clock_synchronized():
+    """커널 시계가 NTP 로 맞춰진 상태인지 (timedatectl 의 'System clock synchronized' 와 같은 판정). 모르면 None."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = ctypes.create_string_buffer(512)  # struct timex, modes=0 → 읽기만
+        state = libc.adjtimex(buf)
+        if state < 0:
+            return None
+        return state != 5  # TIME_ERROR = 동기화 안 됨
+    except Exception:
+        return None
+
+
 def get_ip_address() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -3728,6 +3742,8 @@ class Jetson2Web:
             "device_name": self.config.get("device_name", "Jetson2_Web"),
             "ip_address": get_ip_address(),
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            # 젯슨1이 이 timestamp 로 시계를 맞춤 → NTP 로 맞춰진 시계인지 함께 보냄
+            "time_synced": clock_synchronized(),
             "ai_mode": self.ai_mode_enabled,
             "frying": {
                 "left": self.pot1_status,
