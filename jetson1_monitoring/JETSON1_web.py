@@ -550,7 +550,7 @@ class PersonDetectionWorker(threading.Thread):
                 self.on_triggered = False
                 self.parent._log_ops_event("night_mode_reset", mode=self.mode)
             if self.parent.auto_relay_enabled and not self.on_triggered and self.parent.startup_on_pulse_enabled:
-                self.parent.relay_turn_on(publish_to_jetson2=True)
+                self.parent.relay_turn_on(publish_to_jetson2=True, reason="day_start")
                 self.parent.publish_robot_control("ON")
                 self.on_triggered = True
         else:
@@ -602,7 +602,7 @@ class PersonDetectionWorker(threading.Thread):
                 hold = (now - self.det_hold_start).total_seconds()
                 if hold >= self.detection_hold_sec and not self.on_triggered:
                     if self.parent.auto_relay_enabled:
-                        self.parent.relay_turn_on(publish_to_jetson2=False)
+                        self.parent.relay_turn_on(publish_to_jetson2=False, reason="person_detected")
                         self.parent.publish_relay_status("ON")
                         self.parent.publish_robot_control("ON")
                     self.on_triggered = True
@@ -658,7 +658,7 @@ class PersonDetectionWorker(threading.Thread):
                 if self.night_no_person_deadline is not None and now >= self.night_no_person_deadline:
                     if not self.off_triggered_once:
                         if self.night_auto_off_enabled:
-                            self.parent.send_off_pulse()
+                            self.parent.send_off_pulse(reason="night_no_person")
                             self.parent._log_ops_event(
                                 "night_off_triggered",
                                 reason="no_person_timeout",
@@ -734,7 +734,7 @@ class PersonDetectionWorker(threading.Thread):
             return
         elapsed = (now - self.last_off_pulse).total_seconds()
         if elapsed >= self.periodic_off_interval_min * 60:
-            self.parent.send_off_pulse()
+            self.parent.send_off_pulse(reason="periodic_off")
             self.last_off_pulse = now
 
     def _save_snapshot(self, frame: np.ndarray, timestamp: datetime, motion_box_count: int = 0) -> None:
@@ -1031,12 +1031,13 @@ class Jetson1Web:
         except Exception as e:
             print(f"[GPIO] 초기화 실패: {e}")
 
-    def relay_turn_on(self, publish_to_jetson2: bool = True) -> None:
+    def relay_turn_on(self, publish_to_jetson2: bool = True, reason: str = "", force: bool = False) -> None:
+        # force: 상태 기억과 무관하게 펄스 전송 (자기유지형이라 재시작 후 실제 상태를 모름 → 수동 조작용)
         if not _GPIO_AVAILABLE:
-            self._log_ops_event("relay_on_skipped", reason="gpio_unavailable")
+            self._log_ops_event("relay_on_skipped", reason="gpio_unavailable", trigger=reason)
             return
-        if self.relay_enabled:
-            self._log_ops_event("relay_on_skipped", reason="already_on")
+        if self.relay_enabled and not force:
+            self._log_ops_event("relay_on_skipped", reason="already_on", trigger=reason)
             return
         try:
             if self.relay_mode == "pulse":
@@ -1048,19 +1049,19 @@ class Jetson1Web:
             self.relay_enabled = True
             if publish_to_jetson2:
                 self.publish_relay_status("ON")
-            self._log_ops_event("relay_on", mode=self.relay_mode, publish_to_jetson2=publish_to_jetson2)
-            self._log_relay_event("ON", mode=self.relay_mode, publish_to_jetson2=publish_to_jetson2)
+            self._log_ops_event("relay_on", mode=self.relay_mode, publish_to_jetson2=publish_to_jetson2, trigger=reason, force=force)
+            self._log_relay_event("ON", mode=self.relay_mode, publish_to_jetson2=publish_to_jetson2, trigger=reason, force=force)
         except Exception as e:
             print(f"[GPIO] Relay ON 실패: {e}")
-            self._log_ops_event("relay_on_error", error=str(e))
-            self._log_relay_event("ON_ERROR", error=str(e))
+            self._log_ops_event("relay_on_error", error=str(e), trigger=reason)
+            self._log_relay_event("ON_ERROR", error=str(e), trigger=reason)
 
-    def relay_turn_off(self) -> None:
+    def relay_turn_off(self, reason: str = "", force: bool = False) -> None:
         if not _GPIO_AVAILABLE:
-            self._log_ops_event("relay_off_skipped", reason="gpio_unavailable")
+            self._log_ops_event("relay_off_skipped", reason="gpio_unavailable", trigger=reason)
             return
-        if not self.relay_enabled:
-            self._log_ops_event("relay_off_skipped", reason="already_off")
+        if not self.relay_enabled and not force:
+            self._log_ops_event("relay_off_skipped", reason="already_off", trigger=reason)
             return
         try:
             if self.relay_mode == "pulse":
@@ -1071,16 +1072,16 @@ class Jetson1Web:
                 GPIO.output(29, GPIO.LOW)
             self.relay_enabled = False
             self.publish_relay_status("OFF")
-            self._log_ops_event("relay_off", mode=self.relay_mode)
-            self._log_relay_event("OFF", mode=self.relay_mode)
+            self._log_ops_event("relay_off", mode=self.relay_mode, trigger=reason, force=force)
+            self._log_relay_event("OFF", mode=self.relay_mode, trigger=reason, force=force)
         except Exception as e:
             print(f"[GPIO] Relay OFF 실패: {e}")
-            self._log_ops_event("relay_off_error", error=str(e))
-            self._log_relay_event("OFF_ERROR", error=str(e))
+            self._log_ops_event("relay_off_error", error=str(e), trigger=reason)
+            self._log_relay_event("OFF_ERROR", error=str(e), trigger=reason)
 
-    def send_off_pulse(self) -> None:
+    def send_off_pulse(self, reason: str = "") -> None:
         if not _GPIO_AVAILABLE:
-            self._log_ops_event("relay_off_pulse_skipped", reason="gpio_unavailable")
+            self._log_ops_event("relay_off_pulse_skipped", reason="gpio_unavailable", trigger=reason)
             return
         try:
             GPIO.output(29, GPIO.HIGH)
@@ -1089,12 +1090,12 @@ class Jetson1Web:
             self.relay_enabled = False
             self.publish_relay_status("OFF")
             self.publish_robot_control("OFF")
-            self._log_ops_event("relay_off_pulse", mode=self.relay_mode)
-            self._log_relay_event("OFF_PULSE", mode=self.relay_mode)
+            self._log_ops_event("relay_off_pulse", mode=self.relay_mode, trigger=reason)
+            self._log_relay_event("OFF_PULSE", mode=self.relay_mode, trigger=reason)
         except Exception as e:
             print(f"[GPIO] OFF 펄스 실패: {e}")
-            self._log_ops_event("relay_off_pulse_error", error=str(e))
-            self._log_relay_event("OFF_PULSE_ERROR", error=str(e))
+            self._log_ops_event("relay_off_pulse_error", error=str(e), trigger=reason)
+            self._log_relay_event("OFF_PULSE_ERROR", error=str(e), trigger=reason)
 
     def publish_relay_status(self, status: str) -> None:
         if not self.mqtt_client:
@@ -1745,14 +1746,35 @@ class Jetson1Web:
             return []
         return list(reversed(tail))
 
+    _RELAY_ACTION_TEXT = {
+        "ON": "켜짐",
+        "OFF": "꺼짐",
+        "OFF_PULSE": "꺼짐",
+        "ON_ERROR": "켜기 실패",
+        "OFF_ERROR": "끄기 실패",
+        "OFF_PULSE_ERROR": "끄기 실패",
+    }
+    _RELAY_TRIGGER_TEXT = {
+        "web": "웹 버튼",
+        "person_detected": "사람 감지",
+        "day_start": "주간 시작",
+        "night_no_person": "야간 사람 없음",
+        "periodic_off": "야간 주기 OFF",
+    }
+
     def _log_relay_event(self, action: str, **data) -> None:
+        # 사람이 읽는 한 줄: "[시각] 켜짐 (웹 버튼)" — 상세 값은 ops_logs 에 남음
         ts = datetime.now()
         date_str = ts.strftime("%Y-%m-%d")
-        full_ts = ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        extras = ", ".join(f"{k}={v}" for k, v in data.items()) if data else ""
-        line = f"[{full_ts}] action={action}"
-        if extras:
-            line = f"{line}, {extras}"
+        full_ts = ts.strftime("%Y-%m-%d %H:%M:%S")
+        text = self._RELAY_ACTION_TEXT.get(action, action)
+        trigger = data.get("trigger") or ""
+        detail = self._RELAY_TRIGGER_TEXT.get(trigger, trigger)
+        if data.get("error"):
+            detail = f"{detail}, 오류: {data['error']}" if detail else f"오류: {data['error']}"
+        line = f"[{full_ts}] {text}"
+        if detail:
+            line = f"{line} ({detail})"
         try:
             os.makedirs(self.relay_log_dir, exist_ok=True)
             path = os.path.join(self.relay_log_dir, f"relay_{date_str}.log")

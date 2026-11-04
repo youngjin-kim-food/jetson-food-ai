@@ -80,10 +80,11 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
     @app.post("/api/control/relay")
     async def relay_control(payload: dict = Body(...)):
         action = str(payload.get("action", "")).lower()
+        # 수동 조작은 항상 펄스 전송 (재시작 후 기억한 상태와 실제 릴레이가 다를 수 있음)
         if action == "on":
-            state.relay_turn_on()
+            state.relay_turn_on(reason="web", force=True)
         elif action == "off":
-            state.relay_turn_off()
+            state.relay_turn_off(reason="web", force=True)
         return {"ok": True, "action": action}
 
     @app.post("/api/control/vibration")
