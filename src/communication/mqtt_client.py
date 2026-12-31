@@ -22,7 +22,8 @@ class MQTTClient:
         port: int = 1883,
         client_id: Optional[str] = None,
         topic_prefix: str = "frying_ai",
-        system_info: Optional[Dict[str, Any]] = None
+        system_info: Optional[Dict[str, Any]] = None,
+        keep_trying: bool = False
     ):
         """
         Initialize MQTT client
@@ -33,6 +34,7 @@ class MQTTClient:
             client_id: Unique client ID (auto-generated if None)
             topic_prefix: Prefix for all topics
             system_info: System information dictionary (from SystemInfo class)
+            keep_trying: Keep retrying when the broker is not up yet, and subscribe again after a reconnect
         """
         self.broker = broker
         self.port = port
@@ -50,12 +52,20 @@ class MQTTClient:
 
         self.connected = False
         self.connect_retry_delay = 5  # seconds
+        self.keep_trying = keep_trying
+        self._subscriptions = {}  # topic -> qos
+        if keep_trying:
+            self.client.reconnect_delay_set(min_delay=1, max_delay=30)
 
     def _on_connect(self, client, userdata, flags, reason_code, properties):
         """Callback when connected to broker"""
         if reason_code == 0:
             self.connected = True
             logger.info(f"Connected to MQTT broker at {self.broker}:{self.port}")
+            if self.keep_trying:
+                # The broker forgets subscriptions when the connection drops
+                for topic, qos in list(self._subscriptions.items()):
+                    client.subscribe(topic, qos=qos)
         else:
             self.connected = False
             logger.error(f"Failed to connect to MQTT broker: {reason_code}")
@@ -82,7 +92,10 @@ class MQTTClient:
         """
         try:
             logger.info(f"Connecting to MQTT broker at {self.broker}:{self.port}")
-            self.client.connect(self.broker, self.port, 60)
+            if self.keep_trying:
+                self.client.connect_async(self.broker, self.port, 60)  # the loop thread connects and retries
+            else:
+                self.client.connect(self.broker, self.port, 60)
 
             if blocking:
                 # Start loop and wait for connection
@@ -188,6 +201,7 @@ class MQTTClient:
 
         # Store callback for this topic
         self._callbacks[full_topic] = callback
+        self._subscriptions[full_topic] = qos
 
         self.client.subscribe(full_topic, qos=qos)
         logger.info(f"Subscribed to {full_topic}")

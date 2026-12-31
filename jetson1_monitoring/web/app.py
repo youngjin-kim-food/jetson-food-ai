@@ -152,16 +152,10 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
     async def recording_control(payload: dict = Body(...)):
         pot = str(payload.get("pot", "")).lower()
         action = str(payload.get("action", "")).lower()
-        if pot == "pot1":
-            if action == "start":
-                state.start_stirfry_pot1_recording()
-            elif action == "stop":
-                state.stop_stirfry_pot1_recording()
-        elif pot == "pot2":
-            if action == "start":
-                state.start_stirfry_pot2_recording()
-            elif action == "stop":
-                state.stop_stirfry_pot2_recording()
+        if action == "start":
+            state.pot_collector.request_start(pot)
+        elif action == "stop":
+            state.pot_collector.request_stop(pot)
         return {"ok": True, "pot": pot, "action": action}
 
     @app.post("/api/control/mode")

@@ -12,6 +12,7 @@ import time
 import zlib
 from collections import deque
 from datetime import datetime, time as dtime, timedelta
+from functools import partial
 from typing import Dict, Optional
 import atexit
 import errno
@@ -30,6 +31,7 @@ _APP_LOG_CAPTURE_INSTALLED = False
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gst_camera import GstCamera
+from pot_recorder import PotCollector
 from src.communication.mqtt_client import MQTTClient
 from src.core.system_info import SystemInfo
 from vibration_continuous_runtime import ContinuousVibrationMonitor
@@ -231,6 +233,7 @@ class CameraWorker(threading.Thread):
 
         self.frame_queue = deque(maxlen=1)
         self.latest_frame = None
+        self.latest_frame_ts = 0.0
         self.latest_lock = threading.Lock()
         self.web_frame = None
         self.web_lock = threading.Lock()
@@ -256,6 +259,7 @@ class CameraWorker(threading.Thread):
         self._recovering = False
         self._last_camera_frame_ts = 0.0
         self._last_stale_log_ts = 0.0
+        self._last_pot_photo_ts = 0.0
 
     def run(self):
         self.running = True
@@ -314,6 +318,7 @@ class CameraWorker(threading.Thread):
 
             with self.latest_lock:
                 self.latest_frame = frame.copy()
+                self.latest_frame_ts = cam_ts
 
             self._update_web_frame(frame)
 
@@ -437,6 +442,17 @@ class CameraWorker(threading.Thread):
     def get_latest_frame(self):
         with self.latest_lock:
             return None if self.latest_frame is None else self.latest_frame.copy()
+
+    def take_pot_photo(self, still_sec: float = 5.0):
+        """솥 사진용: (새 프레임, 들어온 뒤 지난 초). 신호가 없거나 화면이 멈췄거나 이미 가져간 프레임이면 None."""
+        now = time.time()
+        if not self.stats["signal"] or now - self.stats["last_change_ts"] > still_sec:
+            return None
+        with self.latest_lock:
+            if self.latest_frame is None or self.latest_frame_ts == self._last_pot_photo_ts:
+                return None
+            self._last_pot_photo_ts = self.latest_frame_ts
+            return self.latest_frame, min(max(0.0, now - self.latest_frame_ts), 1.0)
 
     def get_web_frame(self):
         with self.web_lock:
@@ -945,11 +961,17 @@ class Jetson1Web:
         self.person_worker: Optional[PersonDetectionWorker] = None
         self._init_person_worker()
 
+        self.pot_collector = PotCollector(
+            config,
+            {"pot1": self._pot_photo(1), "pot2": self._pot_photo(2)},
+            log_event=self._log_ops_event,
+            log_error=lambda text: self._log_app_event("ERROR", text),
+        )
+
         self.mqtt_client: Optional[MQTTClient] = None
         self._init_mqtt()
 
         self.web_thread: Optional[threading.Thread] = None
-        self.collection_thread: Optional[threading.Thread] = None
         self.stop_event = threading.Event()
         self.camera_watchdog_thread: Optional[threading.Thread] = None
         self.camera_watchdog_stop = threading.Event()
@@ -965,32 +987,6 @@ class Jetson1Web:
             web_enabled=bool(self.config.get("web_enabled", True)),
         )
 
-        # Stirfry recording state
-        self.stirfry_save_enabled = bool(config.get("stirfry_save_enabled", False))
-        self.stirfry_save_dir = config.get("stirfry_save_dir", "AI_Data/StirFryData")
-        self.stirfry_save_resolution = config.get("stirfry_save_resolution", {"width": 1920, "height": 1536})
-        self.stirfry_jpeg_quality = int(config.get("stirfry_jpeg_quality", 100))
-        self.stirfry_frame_skip = int(config.get("stirfry_frame_skip", 90))
-        self.recording_delay_after_discharge = int(config.get("recording_delay_after_discharge", 20))
-
-        self.stirfry_pot1_recording = False
-        self.stirfry_pot2_recording = False
-        self.stirfry_pot1_food_type = "unknown"
-        self.stirfry_pot2_food_type = "unknown"
-        self.stirfry_pot1_session_id = None
-        self.stirfry_pot2_session_id = None
-        self.stirfry_pot1_session_start_time = None
-        self.stirfry_pot2_session_start_time = None
-        self.stirfry_pot1_frame_count = 0
-        self.stirfry_pot2_frame_count = 0
-        self.stirfry_pot1_metadata = []
-        self.stirfry_pot2_metadata = []
-        self.stirfry_pot1_robot_status = {}
-        self.stirfry_pot2_robot_status = {}
-        self.stirfry_pot1_skip_counter = 0
-        self.stirfry_pot2_skip_counter = 0
-        self.pot1_discharge_timer = None
-        self.pot2_discharge_timer = None
         self.forced_person_detected: Optional[bool] = None
 
         self.person_collection_worker: Optional[PersonDataCollectionWorker] = None
@@ -1015,6 +1011,10 @@ class Jetson1Web:
             self.cameras[2] = CameraWorker(2, stirfry_right_index, self.config)
         else:
             self.cameras[2] = None
+
+    def _pot_photo(self, cam_id: int):
+        cam = self.cameras.get(cam_id)
+        return cam.take_pot_photo if cam is not None else (lambda: None)
 
     def _init_person_worker(self) -> None:
         cam = self.cameras.get(0)
@@ -1046,18 +1046,21 @@ class Jetson1Web:
             broker=broker,
             port=port,
             client_id=self.config.get("mqtt_client_id", "jetson1_web"),
+            keep_trying=True,
         )
         self._log_app_event("INFO", "Connecting MQTT", broker=broker, port=port)
-        self.mqtt_client.connect(blocking=True, timeout=5.0)
+        connected = self.mqtt_client.connect(blocking=True, timeout=5.0)
 
         qos = self.config.get("mqtt_qos", 1)
-        self.mqtt_client.subscribe(self.config.get("mqtt_topic_stirfry_pot1_food_type", "stirfry/pot1/food_type"), self.on_stirfry_pot1_food_type, qos=qos)
-        self.mqtt_client.subscribe(self.config.get("mqtt_topic_stirfry_pot1_control", "stirfry/pot1/control"), self.on_stirfry_pot1_control, qos=qos)
-        self.mqtt_client.subscribe(self.config.get("mqtt_topic_stirfry_pot2_food_type", "stirfry/pot2/food_type"), self.on_stirfry_pot2_food_type, qos=qos)
-        self.mqtt_client.subscribe(self.config.get("mqtt_topic_stirfry_pot2_control", "stirfry/pot2/control"), self.on_stirfry_pot2_control, qos=qos)
+        for pot in ("pot1", "pot2"):
+            self.mqtt_client.subscribe(self.config.get(f"mqtt_topic_stirfry_{pot}_food_type", f"stirfry/{pot}/food_type"), partial(self.on_stirfry_food_type, pot), qos=qos)
+            self.mqtt_client.subscribe(self.config.get(f"mqtt_topic_stirfry_{pot}_control", f"stirfry/{pot}/control"), partial(self.on_stirfry_control, pot), qos=qos)
         self.mqtt_client.subscribe(self.config.get("mqtt_topic_robot_status", "HR/Status"), self.on_robot_status, qos=qos)
         self.mqtt_client.subscribe(self.config.get("mqtt_topic_vibration_control", "calibration/vibration/control"), self.on_vibration_control, qos=qos)
-        self._log_app_event("INFO", "MQTT connected and subscriptions registered", qos=qos)
+        if connected:
+            self._log_app_event("INFO", "MQTT connected and subscriptions registered", qos=qos)
+        else:
+            self._log_app_event("WARNING", "MQTT broker not reachable yet, retrying in background", broker=broker)
 
     def init_gpio(self) -> None:
         if not _GPIO_AVAILABLE:
@@ -1137,8 +1140,12 @@ class Jetson1Web:
             self._log_ops_event("relay_off_pulse_error", error=str(e), trigger=reason)
             self._log_relay_event("OFF_PULSE_ERROR", error=str(e), trigger=reason)
 
+    def _mqtt_up(self) -> bool:
+        """끊긴 동안의 상태와 명령은 버림 (쌓아 두면 다시 연결될 때 지난 명령이 한꺼번에 로봇으로 나감)."""
+        return self.mqtt_client is not None and self.mqtt_client.is_connected()
+
     def publish_relay_status(self, status: str) -> None:
-        if not self.mqtt_client:
+        if not self._mqtt_up():
             return
         topic = self.config.get("mqtt_topic_jetson1_relay", "jetson1/relay/status")
         payload = {
@@ -1152,7 +1159,7 @@ class Jetson1Web:
             pass
 
     def publish_robot_control(self, command: str) -> None:
-        if not self.mqtt_client:
+        if not self._mqtt_up():
             return
         topic = self.config.get("mqtt_topic", "robot/control")
         payload = {
@@ -1165,43 +1172,14 @@ class Jetson1Web:
         except Exception:
             pass
 
-    def on_stirfry_pot1_food_type(self, client, userdata, message):
+    def on_stirfry_food_type(self, pot, client, userdata, message):
         self._log_mqtt_message(message.topic, message.payload)
-        self.stirfry_pot1_food_type = message.payload.decode().strip()
-        if not self.stirfry_pot1_recording:
-            self.start_stirfry_pot1_recording()
-        else:
-            self.stirfry_pot1_metadata.append({
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                "type": "food_type_change",
-                "value": self.stirfry_pot1_food_type,
-            })
+        self.pot_collector.request_start(pot)
 
-    def on_stirfry_pot2_food_type(self, client, userdata, message):
+    def on_stirfry_control(self, pot, client, userdata, message):
         self._log_mqtt_message(message.topic, message.payload)
-        self.stirfry_pot2_food_type = message.payload.decode().strip()
-        if not self.stirfry_pot2_recording:
-            self.start_stirfry_pot2_recording()
-        else:
-            self.stirfry_pot2_metadata.append({
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                "type": "food_type_change",
-                "value": self.stirfry_pot2_food_type,
-            })
-
-    def on_stirfry_pot1_control(self, client, userdata, message):
-        self._log_mqtt_message(message.topic, message.payload)
-        cmd = message.payload.decode().strip().lower()
-        if cmd in ["stop", "discharge"]:
-            if self.stirfry_pot1_recording:
-                threading.Timer(self.recording_delay_after_discharge, self.stop_stirfry_pot1_recording).start()
-
-    def on_stirfry_pot2_control(self, client, userdata, message):
-        self._log_mqtt_message(message.topic, message.payload)
-        cmd = message.payload.decode().strip().lower()
-        if cmd in ["stop", "discharge"]:
-            if self.stirfry_pot2_recording:
-                threading.Timer(self.recording_delay_after_discharge, self.stop_stirfry_pot2_recording).start()
+        if message.payload.decode().strip().lower() in ["stop", "discharge"]:
+            self.pot_collector.request_stop(pot, float(self.config.get("recording_delay_after_discharge", 20)))
 
     def on_robot_status(self, client, userdata, message):
         self._log_mqtt_message(message.topic, message.payload)
@@ -1260,37 +1238,8 @@ class Jetson1Web:
                     recipe=recipe,
                     process_type=process_type,
                 )
-            robot_meta = {
-                "recipe": recipe,
-                "process_type": process_type,
-                "running_time": pot_data.get("RunningTime", ""),
-                "target_time": pot_data.get("TargetTime", ""),
-                "rb_status": pot_data.get("RBstatus", ""),
-            }
-            if pot_num == "0":
-                self.stirfry_pot1_robot_status = robot_meta
-                if process_type in ["투입", "조리"]:
-                    if not self.stirfry_pot1_recording:
-                        self.stirfry_pot1_food_type = recipe or "unknown"
-                        self.start_stirfry_pot1_recording()
-                elif process_type == "배출":
-                    if self.stirfry_pot1_recording:
-                        if self.pot1_discharge_timer:
-                            self.pot1_discharge_timer.cancel()
-                        self.pot1_discharge_timer = threading.Timer(self.recording_delay_after_discharge, self.stop_stirfry_pot1_recording)
-                        self.pot1_discharge_timer.start()
-            elif pot_num == "1":
-                self.stirfry_pot2_robot_status = robot_meta
-                if process_type in ["투입", "조리"]:
-                    if not self.stirfry_pot2_recording:
-                        self.stirfry_pot2_food_type = recipe or "unknown"
-                        self.start_stirfry_pot2_recording()
-                elif process_type == "배출":
-                    if self.stirfry_pot2_recording:
-                        if self.pot2_discharge_timer:
-                            self.pot2_discharge_timer.cancel()
-                        self.pot2_discharge_timer = threading.Timer(self.recording_delay_after_discharge, self.stop_stirfry_pot2_recording)
-                        self.pot2_discharge_timer.start()
+            if pot_num in ("0", "1"):
+                self.pot_collector.push_robot("pot1" if pot_num == "0" else "pot2", pot_data)
 
     def on_vibration_control(self, client, userdata, message):
         self._log_mqtt_message(message.topic, message.payload)
@@ -1576,136 +1525,6 @@ class Jetson1Web:
         self.vibration_process = None
         self._set_vibration_status("IDLE", "STOPPED")
         self._log_ops_event("vibration_check_stopped", status=self.vibration_status)
-
-    def start_stirfry_pot1_recording(self):
-        if not self.stirfry_save_enabled:
-            return
-        self.stirfry_pot1_recording = True
-        self.stirfry_pot1_frame_count = 0
-        self.stirfry_pot1_skip_counter = 0
-        self.stirfry_pot1_session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.stirfry_pot1_session_start_time = datetime.now()
-        self.stirfry_pot1_metadata = []
-        self.stirfry_pot1_metadata.append({
-            "timestamp": self.stirfry_pot1_session_start_time.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-            "session_id": self.stirfry_pot1_session_id,
-            "food_type": self.stirfry_pot1_food_type,
-        })
-        self._log_ops_event(
-            "stirfry_recording_start",
-            pot="pot1",
-            session_id=self.stirfry_pot1_session_id,
-            food_type=self.stirfry_pot1_food_type,
-        )
-
-    def stop_stirfry_pot1_recording(self):
-        if not self.stirfry_pot1_recording:
-            return
-        self.stirfry_pot1_recording = False
-        self.stirfry_pot1_skip_counter = 0
-        self._log_ops_event(
-            "stirfry_recording_stop",
-            pot="pot1",
-            session_id=self.stirfry_pot1_session_id,
-            frame_count=self.stirfry_pot1_frame_count,
-        )
-
-    def start_stirfry_pot2_recording(self):
-        if not self.stirfry_save_enabled:
-            return
-        self.stirfry_pot2_recording = True
-        self.stirfry_pot2_frame_count = 0
-        self.stirfry_pot2_skip_counter = 0
-        self.stirfry_pot2_session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.stirfry_pot2_session_start_time = datetime.now()
-        self.stirfry_pot2_metadata = []
-        self.stirfry_pot2_metadata.append({
-            "timestamp": self.stirfry_pot2_session_start_time.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-            "session_id": self.stirfry_pot2_session_id,
-            "food_type": self.stirfry_pot2_food_type,
-        })
-        self._log_ops_event(
-            "stirfry_recording_start",
-            pot="pot2",
-            session_id=self.stirfry_pot2_session_id,
-            food_type=self.stirfry_pot2_food_type,
-        )
-
-    def stop_stirfry_pot2_recording(self):
-        if not self.stirfry_pot2_recording:
-            return
-        self.stirfry_pot2_recording = False
-        self.stirfry_pot2_skip_counter = 0
-        self._log_ops_event(
-            "stirfry_recording_stop",
-            pot="pot2",
-            session_id=self.stirfry_pot2_session_id,
-            frame_count=self.stirfry_pot2_frame_count,
-        )
-
-    def _save_stirfry_frame(self, frame: np.ndarray, pot: str):
-        if not self.stirfry_save_enabled or frame is None:
-            return
-        now = datetime.now()
-        ts_name = now.strftime("%H%M%S_%f")[:-3]
-        full_timestamp = now.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-
-        base_dir = os.path.expanduser(f"~/{self.stirfry_save_dir}")
-        if pot == "pot1":
-            session_dir = os.path.join(base_dir, "pot1", self.stirfry_pot1_session_id, self.stirfry_pot1_food_type)
-            cam_dir = "camera_0"
-        else:
-            session_dir = os.path.join(base_dir, "pot2", self.stirfry_pot2_session_id, self.stirfry_pot2_food_type)
-            cam_dir = "camera_1"
-
-        out_dir = os.path.join(session_dir, cam_dir)
-        os.makedirs(out_dir, mode=0o755, exist_ok=True)
-        save_width = self.stirfry_save_resolution["width"]
-        save_height = self.stirfry_save_resolution["height"]
-        resized = cv2.resize(frame, (save_width, save_height), interpolation=cv2.INTER_AREA)
-        out_path = os.path.join(out_dir, f"{cam_dir}_{ts_name}.jpg")
-        cv2.imwrite(out_path, resized, [cv2.IMWRITE_JPEG_QUALITY, self.stirfry_jpeg_quality])
-
-        meta_dir = os.path.join(session_dir, "meta")
-        os.makedirs(meta_dir, mode=0o755, exist_ok=True)
-        meta_path = os.path.join(meta_dir, f"meta_{ts_name}.json")
-        meta_data = {
-            "timestamp": full_timestamp,
-            "frame_id": ts_name,
-            "pot": pot,
-            **(self.stirfry_pot1_robot_status if pot == "pot1" else self.stirfry_pot2_robot_status),
-        }
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(meta_data, f, ensure_ascii=False)
-        self._log_ops_event(
-            "stirfry_snapshot_saved",
-            pot=pot,
-            image_path=out_path,
-            meta_path=meta_path,
-            frame_id=ts_name,
-        )
-
-    def _collection_loop(self):
-        while not self.stop_event.is_set():
-            if self.stirfry_pot1_recording:
-                self.stirfry_pot1_skip_counter += 1
-                if self.stirfry_pot1_skip_counter >= self.stirfry_frame_skip:
-                    self.stirfry_pot1_skip_counter = 0
-                    cam = self.cameras.get(1)
-                    frame = cam.get_latest_frame() if cam else None
-                    if frame is not None:
-                        self._save_stirfry_frame(frame, "pot1")
-                        self.stirfry_pot1_frame_count += 1
-            if self.stirfry_pot2_recording:
-                self.stirfry_pot2_skip_counter += 1
-                if self.stirfry_pot2_skip_counter >= self.stirfry_frame_skip:
-                    self.stirfry_pot2_skip_counter = 0
-                    cam = self.cameras.get(2)
-                    frame = cam.get_latest_frame() if cam else None
-                    if frame is not None:
-                        self._save_stirfry_frame(frame, "pot2")
-                        self.stirfry_pot2_frame_count += 1
-            time.sleep(0.05)
 
     def _log_mqtt_message(self, topic: str, payload) -> None:
         try:
@@ -2010,12 +1829,7 @@ class Jetson1Web:
                 "last_result": self.last_vibration_result,
                 "cnn": self.last_vibration_result.get("cnn", {}) if isinstance(self.last_vibration_result, dict) else {},
             },
-            "recording": {
-                "pot1": self.stirfry_pot1_recording,
-                "pot2": self.stirfry_pot2_recording,
-                "pot1_frames": self.stirfry_pot1_frame_count,
-                "pot2_frames": self.stirfry_pot2_frame_count,
-            },
+            "recording": self.pot_collector.status(),
             "person_collection": person_collection,
             "night_snapshot": night_snapshot,
             "mqtt": {"connected": mqtt_connected},
@@ -2031,7 +1845,7 @@ class Jetson1Web:
             self.person_worker.mode = mode
 
     def _publish_mqtt_status(self, person_detected_override: Optional[bool] = None) -> None:
-        if not self.mqtt_client:
+        if not self._mqtt_up():
             return
         topic = self.config.get("mqtt_topic_jetson1_status", "jetson1/status")
         try:
@@ -2106,9 +1920,8 @@ class Jetson1Web:
             print(f"[Web] Dashboard: http://{host}:{port}/")
             self._log_app_event("INFO", "Web dashboard starting", host=host, port=port)
 
-        self.collection_thread = threading.Thread(target=self._collection_loop, daemon=True)
-        self.collection_thread.start()
-        self._log_app_event("INFO", "Collection loop thread started")
+        self.pot_collector.start()
+        self._log_app_event("INFO", "Pot collector started", enabled=self.pot_collector.enabled)
 
         if self.camera_watch_enabled:
             self.camera_watchdog_start_ts = time.time()
@@ -2186,6 +1999,7 @@ class Jetson1Web:
         self.running = False
         self.stop_event.set()
         self.camera_watchdog_stop.set()
+        self.pot_collector.stop()   # 기록 중인 조리를 끝맺음
 
         if self.person_worker:
             self.person_worker.running = False
