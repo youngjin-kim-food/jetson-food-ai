@@ -1,0 +1,7 @@
+# 작업 PC용: 젯슨 1번의 솥 사진과 로봇 값을 가져옴 (docs/POT_DATA_COLLECTION.md)
+[Unit]
+Description=Pull pot photos and robot data from Jetson #1
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/jetson_backup/jetson-food-ai/scripts/pull_pot_data.py

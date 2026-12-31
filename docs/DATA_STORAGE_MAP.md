@@ -59,6 +59,9 @@
 ---
 
 #### 2. 볶음 모니터링 데이터
+
+> 웹 버전(`JETSON1_web.py`)은 `~/AI_Data/PotData/`에 저장함: [POT_DATA_COLLECTION.md](POT_DATA_COLLECTION.md). 아래는 예전 통합 프로그램 기준.
+
 **경로**: `~/StirFry_Data/`
 
 **구조**:

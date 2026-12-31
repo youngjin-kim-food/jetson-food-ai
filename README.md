@@ -12,7 +12,7 @@ NVIDIA Jetson Orin Nano 기반 식당 모니터링 시스템 (GMSL 카메라 + A
 - **주요 기능**:
   - YOLO 사람 감지 (GPU 가속)
   - 주야간 자동 전환
-  - 볶음 데이터 수집 (`~/AI_Data/StirFryData/`)
+  - 솥 사진과 로봇 값 수집 (`~/AI_Data/PotData/`, [설명](docs/POT_DATA_COLLECTION.md))
   - GPIO 릴레이 제어 (24V Omron)
   - MQTT 통신
 
