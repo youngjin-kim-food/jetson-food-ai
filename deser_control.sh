@@ -27,6 +27,9 @@ STATE_DIR="/run/deser-control"
 STATE_FILE="$STATE_DIR/state.json"
 LAST_RESET_FILE="$STATE_DIR/last_reset.json"
 LOCK_FILE="$STATE_DIR/lock"
+# 이 장비의 웹 서비스 (1번: jetson1-web, 2번: jetson2-web)
+WEB_UNIT="jetson2-web.service"
+[ -f /etc/systemd/system/jetson1-web.service ] && WEB_UNIT="jetson1-web.service"
 EXIT_ABORTED=10  # reset_deser_and_init_cameras.sh: 사전 점검에서 중단 (아무것도 변경 안 함)
 
 POST_MODE=false
@@ -89,9 +92,9 @@ if [ "$POST_MODE" = true ]; then
         reset|reset-skip-relay)
             if [ "$INTERRUPTED" = true ] \
                 && grep -q "\"action\":\"$ACTION\",\"status\":\"failed\"" "$STATE_FILE" 2>/dev/null \
-                && ! systemctl is-active --quiet jetson2-web.service; then
-                echo "[deser-control] $(date '+%F %T') jetson2-web 이 꺼져 있어 다시 시작합니다" | tee -a "$LOG_FILE"
-                systemctl start --no-block jetson2-web.service
+                && ! systemctl is-active --quiet "$WEB_UNIT"; then
+                echo "[deser-control] $(date '+%F %T') $WEB_UNIT 이 꺼져 있어 다시 시작합니다" | tee -a "$LOG_FILE"
+                systemctl start --no-block "$WEB_UNIT"
             fi
             ;;
     esac

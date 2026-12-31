@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from collections import deque
 from datetime import datetime, time as dtime, timedelta
 from typing import Dict, Optional
@@ -230,10 +231,13 @@ class CameraWorker(threading.Thread):
             "last_frame_ts": 0,
             "drop_count": 0,
             "start_ts": 0,
+            "last_change_ts": 0,  # 화면 내용이 마지막으로 바뀐 시각 (0: 아직 프레임 없음)
+            "signal": True,       # False: 전체가 한 가지 색 (카메라 신호 없음 → 초록 화면)
         }
 
         self.running = False
         self._last_web_update = 0.0
+        self._last_view_crc = None
         self._recover_event = threading.Event()
         self._recover_lock = threading.Lock()
         self._recovering = False
@@ -378,6 +382,7 @@ class CameraWorker(threading.Thread):
         target_w = int(self.config.get("web_preview_width", 640))
         target_h = int(h * target_w / max(w, 1))
         small = cv2.resize(draw_frame, (target_w, target_h))
+        self._update_view_health(small, now)
 
         ret, jpg = cv2.imencode(
             ".jpg",
@@ -388,6 +393,15 @@ class CameraWorker(threading.Thread):
             with self.web_lock:
                 self.web_frame = jpg.tobytes()
         self._last_web_update = now
+
+    def _update_view_health(self, small: np.ndarray, now: float) -> None:
+        """대시보드용 영상 상태: 신호 없음(단색 화면)과 멈춤(같은 화면 반복)을 구분."""
+        sample = small[::4, ::4]
+        self.stats["signal"] = bool((sample != sample[0, 0]).any())
+        crc = zlib.crc32(sample.tobytes())
+        if crc != self._last_view_crc:
+            self._last_view_crc = crc
+            self.stats["last_change_ts"] = now
 
     def get_frame_for_ai(self):
         try:

@@ -5,10 +5,21 @@ from pathlib import Path
 from typing import Dict
 
 from fastapi import FastAPI, Body
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import camera_recovery
 from .mjpeg import mjpeg_stream
+
+
+class _NoCacheStaticFiles(StaticFiles):
+    """배포 후 키오스크 브라우저가 옛 CSS/폰트를 캐시에서 그대로 쓰지 않도록 매번 재검증."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastAPI:
@@ -19,11 +30,11 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
     static_dir = base_dir / "static"
     server_started = time.time()  # 대시보드가 웹 재시작을 감지해 카메라 스트림을 다시 연결하는 기준
 
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+    app.mount("/static", _NoCacheStaticFiles(directory=str(static_dir)), name="static")
 
     @app.get("/")
     async def index():
-        return FileResponse(str(template_path))
+        return FileResponse(str(template_path), headers={"Cache-Control": "no-cache"})
 
     @app.get("/mjpeg/cam{cam_id}")
     async def mjpeg(cam_id: int):
@@ -57,6 +68,24 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
     @app.get("/api/config")
     async def get_config():
         return JSONResponse(config)
+
+    # ---- 카메라 초기화 (install_deser_control.sh 로 설치한 root 서비스에 시작만 요청) ----
+    recovery_cooldown = int(config.get("camera_recovery_cooldown_sec", 60))
+
+    @app.get("/api/camera-recovery/status")
+    async def camera_recovery_status():
+        return JSONResponse(await run_in_threadpool(camera_recovery.get_status, recovery_cooldown))
+
+    @app.post("/api/camera-recovery/{action}")
+    async def camera_recovery_start(action: str):
+        result = await run_in_threadpool(camera_recovery.start_action, action, recovery_cooldown)
+        try:
+            state._log_ops_event(
+                "camera_recovery_request", action=action, ok=result.get("ok"), error=result.get("error")
+            )
+        except Exception:
+            pass
+        return JSONResponse(result)
 
     @app.get("/api/mqtt/log")
     async def mqtt_log():
