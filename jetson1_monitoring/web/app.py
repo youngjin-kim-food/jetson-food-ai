@@ -17,6 +17,7 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
     base_dir = Path(__file__).resolve().parent
     template_path = base_dir / "templates" / "dashboard.html"
     static_dir = base_dir / "static"
+    server_started = time.time()  # 대시보드가 웹 재시작을 감지해 카메라 스트림을 다시 연결하는 기준
 
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
@@ -47,6 +48,7 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
         return JSONResponse(
             {
                 "api_timestamp": time.time(),
+                "server_started": server_started,
                 "cameras": cameras_status,
                 **base,
             }

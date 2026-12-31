@@ -267,11 +267,39 @@
             }
         }
 
+        let statusFails = 0;
+        let serverStarted = null;
+
+        function reconnectCameras() {
+            document.querySelectorAll('.camera-box img').forEach(img => {
+                const base = img.getAttribute('src').split('?')[0];
+                img.src = `${base}?t=${Date.now()}`;
+            });
+        }
+
         async function updateStatus() {
+            let data;
             try {
                 const res = await fetch('/api/status');
-                const data = await res.json();
+                data = await res.json();
+            } catch (e) {
+                statusFails++;
+                if (statusFails >= 2) {
+                    document.getElementById('status-bar').textContent = '대시보드 연결 끊김 - 다시 연결하는 중';
+                }
+                console.error('Status update failed:', e);
+                return;
+            }
+            // 웹 서비스가 재시작됐으면(시작 시각 변경 / 연속 실패 후 복구) 카메라 스트림을 다시 연결
+            const restarted = statusFails >= 2
+                || (serverStarted !== null && data.server_started !== serverStarted);
+            statusFails = 0;
+            serverStarted = data.server_started;
+            if (restarted) {
+                reconnectCameras();
+            }
 
+            try {
                 for (let i = 0; i < 3; i++) {
                     const cam = data.cameras[`cam${i}`];
                     const elem = document.getElementById(`status-${i}`);
