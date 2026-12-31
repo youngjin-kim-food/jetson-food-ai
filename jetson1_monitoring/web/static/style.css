@@ -55,8 +55,8 @@ body {
 .grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 20px var(--gap);
-    padding: 20px;
+    gap: 14px var(--gap);
+    padding: 14px 20px;
 }
 .cell { min-width: 0; }
 .cell-head {
@@ -116,13 +116,34 @@ body {
 .is-warn { color: var(--warn); }
 .is-risk { color: var(--risk); }
 
+/* ---- 장비 + 최근 기록 ---- */
+.info { display: grid; grid-template-columns: 1fr 1fr; gap: 20px var(--gap); padding: 0 20px 14px; }
+.info .cell-head { margin-bottom: 4px; }
+.meters, .events { margin: 0; padding: 0; border-top: 1px solid var(--line); list-style: none; }
+.meters div, .events li {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 30px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+}
+.meters dt { flex: 0 0 70px; color: var(--sub); }
+.meters dd { flex: 0 0 116px; margin: 0; font-weight: 600; text-align: right; }
+.meters .wide { flex: 1; }
+.meters .bar { flex: 1; height: 6px; border-radius: 3px; overflow: hidden; background: var(--surface); }
+.bar i { display: block; width: 0; height: 100%; background: var(--blue); }
+.bar i.high { background: #D64545; }
+.events li { overflow: hidden; }
+.events time { flex: 0 0 auto; min-width: 48px; color: var(--sub); }
+
 /* ---- 버튼 ---- */
 .actions {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 12px;
-    padding: 0 20px 20px;
+    padding: 0 20px 14px;
 }
 .actions .btn-menu { margin-left: auto; }
 .result { color: var(--sub); font-size: 15px; }
@@ -186,10 +207,10 @@ body {
     .facts div { display: block; border-bottom: 0; }
     .facts dt { font-size: 14px; }
     .facts dd { text-align: left; }
-    .view { max-height: calc(100vh - 330px); width: 100%; }
+    .view { max-height: calc(100vh - 520px); width: 100%; }
 }
 
 @media (max-width: 560px) {
-    .grid { grid-template-columns: 1fr; }
+    .grid, .info { grid-template-columns: 1fr; }
     .row { grid-template-columns: 1fr; gap: 6px; }
 }

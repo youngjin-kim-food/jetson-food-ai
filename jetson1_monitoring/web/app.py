@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import camera_recovery
 from .mjpeg import mjpeg_stream
+from .network import read_network
 
 
 class _NoCacheStaticFiles(StaticFiles):
@@ -61,6 +62,7 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
                 "api_timestamp": time.time(),
                 "server_started": server_started,
                 "cameras": cameras_status,
+                "network": read_network(),
                 **base,
             }
         )
@@ -100,6 +102,10 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
             return JSONResponse(state.get_recent_ops_events(limit=limit))
         except Exception:
             return JSONResponse([])
+
+    @app.get("/api/events")
+    async def recent_events():
+        return JSONResponse(list(state.recent_events))
 
     @app.get("/api/app/log")
     async def app_log(limit: int = 100):

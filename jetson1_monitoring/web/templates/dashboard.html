@@ -34,10 +34,28 @@
                 <div><dt>로봇 통신</dt><dd id="f-mqtt">-</dd></div>
                 <div><dt>릴레이</dt><dd id="f-relay">-</dd></div>
                 <div><dt>진동</dt><dd id="f-vib">-</dd></div>
-                <div><dt>남은 저장 공간</dt><dd id="f-disk">-</dd></div>
+                <div><dt>사람 사진 저장</dt><dd id="f-photo">-</dd></div>
             </dl>
         </section>
     </main>
+
+    <div class="info">
+        <section class="cell">
+            <div class="cell-head"><h2>장비</h2></div>
+            <dl class="meters">
+                <div><dt>CPU</dt><dd class="bar"><i id="b-cpu"></i></dd><dd id="m-cpu">-</dd></div>
+                <div><dt>메모리</dt><dd class="bar"><i id="b-mem"></i></dd><dd id="m-mem">-</dd></div>
+                <div><dt>온도</dt><dd class="bar"><i id="b-temp"></i></dd><dd id="m-temp">-</dd></div>
+                <div><dt>저장 공간</dt><dd class="bar"><i id="b-disk"></i></dd><dd id="m-disk">-</dd></div>
+                <div><dt id="net-name">와이파이</dt><dd class="bar"><i id="b-net"></i></dd><dd id="m-net">-</dd></div>
+                <div><dt>작동 시간</dt><dd class="wide" id="uptime">-</dd></div>
+            </dl>
+        </section>
+        <section class="cell">
+            <div class="cell-head"><h2>최근 기록</h2></div>
+            <ol class="events" id="events"><li><span class="note">기록 없음</span></li></ol>
+        </section>
+    </div>
 
     <div class="actions">
         <button class="btn btn-lg btn-primary" id="btn-reset" onclick="resetCameras()">카메라 초기화</button>
@@ -165,7 +183,7 @@
 
         function markDisconnected() {
             for (const i of [0, 1, 2]) setCamera(i, '연결 끊김', '', resetAt !== null ? '카메라 초기화 중' : '화면 연결 끊김');
-            for (const id of ['f-person', 'f-mode', 'f-mqtt', 'f-relay', 'f-vib', 'f-disk']) fact(id, '-');
+            for (const id of ['f-person', 'f-mode', 'f-mqtt', 'f-relay', 'f-vib', 'f-photo']) fact(id, '-');
             $('updated').textContent = '연결 끊김';
         }
 
@@ -204,15 +222,80 @@
             fact('f-relay', d.relay_enabled ? '켜짐' : '꺼짐');
             const vib = d.vibration ? d.vibration.status : '';
             fact('f-vib', VIB[vib] || vib || '-', vib === 'ABNORMAL' ? 'risk' : '');
-            if (d.system && d.system.disk) {
-                const free = d.system.disk.total_gb - d.system.disk.used_gb;
-                fact('f-disk', `${free.toFixed(0)}\u00A0GB`, free < 10 ? 'risk' : '');
-            }
+            const pc = d.person_collection || {};
+            fact('f-photo', pc.enabled ? `${(pc.count || 0).toLocaleString('ko-KR')}장` : '꺼짐');
+            renderMachine(d.system || {}, d.network || {});
             $('updated').textContent = new Date(now * 1000).toLocaleTimeString('ko-KR');
 
             const live = (d.vibration && d.vibration.live) || {};
             $('vib-live').textContent = live.total_samples ? `최근 3초 ${live.total_samples}회 수신` : '센서 수신 없음';
             if (openLog) refreshLog();
+        }
+
+        // ---- 장비 ----
+        function meter(id, percent, text, high) {
+            $(`m-${id}`).textContent = text;
+            $(`b-${id}`).style.width = `${Math.max(0, Math.min(100, percent))}%`;
+            $(`b-${id}`).className = percent >= high ? 'high' : '';
+        }
+
+        function renderNetwork(net) {
+            $('net-name').textContent = net.type === 'wired' ? '유선' : '와이파이';
+            const weak = net.type === 'none' || (net.type === 'wifi' && net.dbm < -75);
+            // 막대: -90 dBm 이하 0 %, -40 dBm 이상 100 %
+            const percent = net.type === 'wired' ? 100 : net.type === 'wifi' ? (net.dbm + 90) * 2 : 0;
+            const level = net.dbm >= -60 ? '좋음' : net.dbm >= -75 ? '보통' : '약함';
+            $('m-net').textContent = net.type === 'wired' ? '연결됨'
+                : net.type === 'wifi' ? `${level} ${String(net.dbm).replace('-', '\u2212')}\u00A0dBm` : '끊김';
+            $('m-net').className = weak ? 'is-risk' : '';
+            $('b-net').style.width = `${Math.max(weak ? 4 : 0, Math.min(100, percent))}%`;
+            $('b-net').className = weak ? 'high' : '';
+        }
+
+        function renderMachine(sys, net) {
+            renderNetwork(net);
+            if (sys.cpu_percent !== undefined) meter('cpu', sys.cpu_percent, `${Math.round(sys.cpu_percent)}\u00A0%`, 90);
+            if (sys.memory) meter('mem', sys.memory.percent, `${Math.round(sys.memory.percent)}\u00A0%`, 90);
+            const temp = sys.gpu && sys.gpu.temperature_c;
+            if (temp) meter('temp', temp, `${Math.round(temp)}\u00A0°C`, 85);
+            if (sys.disk) meter('disk', sys.disk.percent, `${Math.round(sys.disk.total_gb - sys.disk.used_gb)}\u00A0GB 남음`, 95);
+            const up = sys.uptime_seconds || 0;
+            const day = Math.floor(up / 86400), hour = Math.floor(up % 86400 / 3600), min = Math.floor(up % 3600 / 60);
+            $('uptime').textContent = `${day ? day + '일 ' : ''}${day || hour ? hour + '시간 ' : ''}${min}분`;
+        }
+
+        // ---- 최근 기록: 5초마다 쌓이는 사진 저장 같은 기록은 서버에서 뺌 ----
+        const EVENTS = {
+            web_started: () => '대시보드 시작',
+            camera_recovery_request: e => e.ok ? '카메라 초기화' : '카메라 초기화 실패',
+            relay_on: () => '릴레이 켜짐',
+            relay_off: () => '릴레이 꺼짐',
+            night_person_detected: () => '야간 사람 감지',
+            stirfry_recording_start: e => `${e.pot === 'pot2' ? '볶음 오른쪽' : '볶음 왼쪽'} 녹화 시작`,
+            stirfry_recording_stop: e => `${e.pot === 'pot2' ? '볶음 오른쪽' : '볶음 왼쪽'} 녹화 끝`,
+            robot_recipe_changed: () => '로봇 메뉴 변경',
+            vibration_check_completed: () => '진동 측정 끝',
+            vibration_check_failed: () => '진동 측정 실패'
+        };
+
+        async function refreshEvents() {
+            let items;
+            try {
+                items = await getJSON('/api/events');
+            } catch (e) {
+                return;
+            }
+            const list = items.filter(e => EVENTS[e.event]).slice(0, 6).map(e => {
+                const li = document.createElement('li');
+                const time = document.createElement('time');
+                const ts = String(e.timestamp || '');
+                const now = new Date();
+                const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+                time.textContent = ts.startsWith(today) ? ts.slice(11, 16) : ts.slice(5, 16);
+                li.append(time, EVENTS[e.event](e));
+                return li;
+            });
+            if (list.length) $('events').replaceChildren(...list);
         }
 
         // ---- 카메라 초기화 ----
@@ -342,7 +425,9 @@
         loadConfig();
         refreshReset();
         updateStatus();
+        refreshEvents();
         setInterval(updateStatus, 2000);
+        setInterval(refreshEvents, 10000);
     </script>
 </body>
 </html>

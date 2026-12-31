@@ -106,6 +106,15 @@ def get_recent_app_log_entries(limit: int = 100) -> list:
     return list(reversed(tail))
 
 
+# 대시보드 '최근 기록'에 보여줄 이벤트 (몇 초마다 쌓이는 사진 저장, OFF 펄스 등은 제외)
+RECENT_EVENT_COUNT = 20
+RECENT_EVENTS = (
+    "web_started", "camera_recovery_request", "relay_on", "relay_off", "night_person_detected",
+    "stirfry_recording_start", "stirfry_recording_stop", "robot_recipe_changed",
+    "vibration_check_completed", "vibration_check_failed",
+)
+
+
 class _StreamToAppLog:
     def __init__(self, original, stream_name: str):
         self.original = original
@@ -905,6 +914,7 @@ class Jetson1Web:
         self.app_event_log = deque(maxlen=int(config.get("app_log_maxlen", 500)))
         self.mqtt_log_dir = os.path.join(SCRIPT_DIR, "mqtt_logs")
         self.ops_log_dir = os.path.join(SCRIPT_DIR, "ops_logs")
+        self.recent_events = deque(self._load_recent_events(), maxlen=RECENT_EVENT_COUNT)
         self.app_log_dir = os.path.join(SCRIPT_DIR, "app_logs")
         self.relay_log_dir = os.path.join(SCRIPT_DIR, "relay_logs")
         self._ops_log_lock = threading.Lock()
@@ -1704,6 +1714,26 @@ class Jetson1Web:
         except Exception:
             pass
 
+    def _load_recent_events(self) -> list:
+        """웹을 다시 켜도 '최근 기록'이 비지 않게 최근 이틀 기록에서 읽음 (최신 순)."""
+        found = deque(maxlen=RECENT_EVENT_COUNT)
+        try:
+            names = sorted(n for n in os.listdir(self.ops_log_dir) if n.startswith("ops_") and n.endswith(".jsonl"))
+        except OSError:
+            return []
+        for name in names[-2:]:
+            try:
+                with open(os.path.join(self.ops_log_dir, name), "r", encoding="utf-8") as f:
+                    for line in f:
+                        if not any(f'"{event}"' in line for event in RECENT_EVENTS):
+                            continue
+                        entry = json.loads(line)
+                        if isinstance(entry, dict) and entry.get("event") in RECENT_EVENTS:
+                            found.append(entry)
+            except (OSError, ValueError):
+                continue
+        return list(found)[::-1]
+
     def _log_ops_event(self, event: str, **data) -> None:
         ts = datetime.now()
         entry = {
@@ -1712,6 +1742,8 @@ class Jetson1Web:
             **data,
         }
         self.ops_event_log.appendleft(entry)
+        if event in RECENT_EVENTS:
+            self.recent_events.appendleft(entry)
         try:
             os.makedirs(self.ops_log_dir, exist_ok=True)
             date_str = ts.strftime("%Y-%m-%d")
@@ -2013,6 +2045,7 @@ class Jetson1Web:
         print("Jetson1 Web (Headless) Starting...")
         print("=" * 60)
         self._log_app_event("INFO", "Jetson1 startup sequence started")
+        self._log_ops_event("web_started")
 
         self.init_gpio()
         gmsl_ok = ensure_gmsl_initialized(self.config)
