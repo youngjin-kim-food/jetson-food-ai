@@ -1,6 +1,7 @@
 """FastAPI app factory for Jetson1 web dashboard."""
 
 import time
+import zlib
 from pathlib import Path
 from typing import Dict
 
@@ -30,6 +31,9 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
     template_path = base_dir / "templates" / "dashboard.html"
     static_dir = base_dir / "static"
     server_started = time.time()  # 대시보드가 웹 재시작을 감지해 카메라 스트림을 다시 연결하는 기준
+
+    # 화면 파일이 바뀐 채로 웹이 재시작되면 열려 있는 대시보드가 스스로 새로고침하는 기준
+    page_version = zlib.crc32(template_path.read_bytes() + (static_dir / "style.css").read_bytes())
 
     app.mount("/static", _NoCacheStaticFiles(directory=str(static_dir)), name="static")
 
@@ -61,6 +65,7 @@ def create_app(cameras: Dict[int, object], state: object, config: dict) -> FastA
             {
                 "api_timestamp": time.time(),
                 "server_started": server_started,
+                "page_version": page_version,
                 "cameras": cameras_status,
                 "network": read_network(),
                 **base,

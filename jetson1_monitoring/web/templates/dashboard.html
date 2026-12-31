@@ -126,6 +126,7 @@
 
         let statusFails = 0;
         let serverStarted = null;
+        let pageVersion = null;
         let resetAt = null;           // 결과를 기다리는 초기화의 요청 시각 (서버 기준, 초)
         let resetClickedMs = 0;
         let resetTimer = null;
@@ -196,6 +197,12 @@
                 if (statusFails >= 2) markDisconnected();
                 return;
             }
+            // 화면 파일이 바뀌었으면 페이지를 새로 불러옴
+            if (pageVersion !== null && d.page_version !== pageVersion) {
+                location.reload();
+                return;
+            }
+            pageVersion = d.page_version;
             // 웹이 재시작됐으면(시작 시각 변경 / 연속 실패 후 복구) 영상을 다시 연결
             const restarted = statusFails >= 2 || (serverStarted !== null && d.server_started !== serverStarted);
             statusFails = 0;
