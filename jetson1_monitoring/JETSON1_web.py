@@ -209,6 +209,10 @@ def ensure_gmsl_initialized(config: dict) -> bool:
     return True
 
 
+FRAME_POLL_SEC = 0.005  # 새 프레임 확인 간격 (30 fps 카메라의 프레임 간격은 33 ms)
+NO_FRAME_SEC = 3.0      # 이 시간 동안 첫 프레임이 없으면 신호 없음
+
+
 class CameraWorker(threading.Thread):
     """Camera capture worker (latest frame only)."""
 
@@ -273,14 +277,31 @@ class CameraWorker(threading.Thread):
                 fps_frame_count = 0
 
             now = time.time()
+            if now - fps_calc_time >= 1.0 or now < fps_calc_time:
+                self.stats["fps"] = fps_frame_count
+                fps_frame_count = 0
+                fps_calc_time = now
+
+            new_frame = False
             stale_sec = float(self.config.get("camera_stale_log_sec", 5.0))
             cam_ts = getattr(self.camera, "last_frame_ts", 0.0) or 0.0
             if cam_ts > 0:
-                if cam_ts > self._last_camera_frame_ts:
+                # 시계가 뒤로 맞춰져도 멈추지 않게 크기 비교가 아니라 달라졌는지로 판단
+                new_frame = cam_ts != self._last_camera_frame_ts
+                if new_frame:
                     self._last_camera_frame_ts = cam_ts
                 elif stale_sec > 0 and now - cam_ts >= stale_sec and now - self._last_stale_log_ts >= stale_sec:
                     print(f"[CAM{self.cam_id}] Frame stalled ({now - cam_ts:.1f}s since last new frame)")
                     self._last_stale_log_ts = now
+            elif self.stats["signal"] and now - self.stats["start_ts"] >= NO_FRAME_SEC:
+                # 시작한 뒤 한 장도 안 들어옴 → 대시보드에 '신호 없음'
+                self.stats["signal"] = False
+                self.stats["last_change_ts"] = now
+
+            # 새 프레임이 있을 때만 처리 (같은 프레임을 초당 수백 번 복사하던 CPU 낭비 방지)
+            if not new_frame:
+                time.sleep(FRAME_POLL_SEC)
+                continue
 
             ret, frame = self.camera.read()
             if not ret or frame is None:
@@ -297,11 +318,6 @@ class CameraWorker(threading.Thread):
             self._update_web_frame(frame)
 
             fps_frame_count += 1
-            if now - fps_calc_time >= 1.0:
-                self.stats["fps"] = fps_frame_count
-                fps_frame_count = 0
-                fps_calc_time = now
-
             self.stats["frame_count"] += 1
             self.stats["last_frame_ts"] = now
 
